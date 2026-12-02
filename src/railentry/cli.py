@@ -39,8 +39,16 @@ def trace_case(desk, sample):
         outcome = None
     receipt = desk.publish(sample['restore'])
     restored = desk.lookup(sample['recheck'])
+    recovery = None
+    if EXPERIMENT and restored['context'].get('experiment', {}).get('health') == 'recovery_probe':
+        probe = {'actor': sample['feedback']['actor'], 'event': 'restored-canary-healthy',
+                 'success': True, 'elapsed_ms': 300, 'at': sample['recheck']['at'] + 2}
+        probe_receipt = desk.feedback(probe | {'exposure': restored['request']})
+        recovered = desk.lookup(sample['recheck'] | {'at': sample['recheck']['at'] + 3})
+        recovery = {'probe_receipt': probe_receipt, 'recovered': recovered}
     return {'installation': first, 'normal': normal, 'change': damaged, 'degraded': degraded,
-            'feedback': outcome, 'restore': receipt, 'recheck': restored, 'journal': desk.status()}
+            'feedback': outcome, 'restore': receipt, 'recheck': restored, 'recovery': recovery,
+            'journal': desk.status()}
 
 
 def create_parser():

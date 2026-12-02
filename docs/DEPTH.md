@@ -23,3 +23,7 @@
 | TRAP-53 | 同条业务记录重放时其他写请求不会改写结果；重排在预期版本中确定。 | `src/railentry/desk.py` | `tests/test_release_lifecycle.py::TestReleaseLifecycle::test_request_does_not_inherit_previous_candidates` |
 | TRAP-26 | 两个调用方不能用同一旧版本各自推进发布。 | `src/railentry/desk.py` | `tests/test_release_lifecycle.py::TestReleaseLifecycle::test_stale_revision_does_not_publish` |
 | TRAP-14 | 同一批内重复业务键被一并隔离。 | `src/railentry/ticket_intents/service.py` | `tests/test_ticket_intents.py::TestBusinessRules::test_reject_duplicate_references` |
+| TRAP-61 | 回滚后旧配置的失败记录不污染恢复判断，金丝雀健康回执才恢复自助分流。 | `src/railentry/entry_reliability/decisions.py` `src/railentry/journal.py` | `tests/test_release_lifecycle.py::TestReleaseLifecycle::test_rollback_recovers_self_service_only_after_healthy_receipt` |
+| TRAP-62 | 故障未随回滚消除时入口继续转人工。 | `src/railentry/entry_reliability/decisions.py` | `tests/test_release_lifecycle.py::TestReleaseLifecycle::test_fault_that_survives_rollback_keeps_routing_to_crew` |
+| TRAP-63 | 回执重试只改上报时间不重复计数，改报成败或耗时返回 409。 | `src/railentry/journal.py` | `tests/test_release_lifecycle.py::TestReleaseLifecycle::test_retimed_receipt_is_not_double_counted_but_changed_outcome_conflicts` |
+| TRAP-64 | 坏配置的迟到回执仍归原配置签名，恢复待定期间仅放行一次金丝雀探测。 | `src/railentry/entry_reliability/decisions.py` | `tests/test_entry_reliability.py::TestBusinessRules::test_stale_config_failures_keep_crew_until_healthy_receipt` |

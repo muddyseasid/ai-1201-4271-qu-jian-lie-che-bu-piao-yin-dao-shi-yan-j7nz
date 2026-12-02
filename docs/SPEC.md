@@ -21,6 +21,15 @@
 | `entry_reliability` | 按真实补票回执滚动切回人工补票 | `minimum`, `error_cap`, `max_elapsed` |
 | `ticket_entry` | 按交付门槛生成业务动作，附参考数据和诊断。 | `group_cap`, `min_score` |
 
+- `POST /api/outcomes` 登记一次曝光的真实补票回执，字段为 `exposure`、`actor`、`event`、`success`、`elapsed_ms`、`at`。回执绑定曝光当时生效的配置签名（各模块 profile 版本的校验和，随 `lookups.config_sig` 落库），熔断与恢复按 `(experiment, arm, epoch, config_sig)` 分窗统计：坏配置触发熔断后，其失败记录保留在原配置签名下；配置回滚后这些旧记录（含迟到样本）不计入恢复判断。同一回执重试且仅 `at` 变化时只刷新上报时间、不新增计数，返回 `retimed`；完全相同的重试返回 `replayed`；`event`、`success` 或 `elapsed_ms` 与原回执不一致时返回 409 `feedback_conflict`。
+
+## 熔断与回滚恢复
+
+- 当前配置的自助臂回执达到 `minimum` 且错误率或耗时超过 `entry_reliability` 阈值时熔断，`arm` 切到人工控制臂，原因码 `rail_entry_circuit_open`。
+- 回滚后当前配置尚无自身回执，但存在其他配置签名的历史故障时，入口保持人工兜底（`rail_entry_recovery_pending`），同时只放行一次金丝雀探测到自助臂（`rail_entry_recovery_probe`）；探测未回执前后续查询一律转人工。
+- 当前配置收到未恶化的有效健康回执后恢复正常自助分流（`health=recovered`）；探测或新回执仍恶化时继续熔断。故障未消除前不会仅因回滚动作本身恢复自助。
+- 实验未激活、流量留观或无历史故障的初次投放不受恢复门槛影响，仍按正常分桶分流。
+
 ## 异常与恢复
 
 单行时间区间倒置、重复业务键、已删除记录重复删或同一作用域内规则重叠时，发布回执登记原因码，保留同批其他有效变更。

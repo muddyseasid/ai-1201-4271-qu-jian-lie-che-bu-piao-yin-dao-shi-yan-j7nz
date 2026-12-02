@@ -119,7 +119,15 @@ class FareDesk:
             frame = TicketReview(demand, previous_trip=self.journal.remembered(db, demand),
                           feedback=self.journal.measured(db, demand.at) if True else {},
                           withdrawn=self.journal.withdrawal_refs(db))
+            frame.config_sig = self.journal.release_signature(db, revision)
 
+            def outstanding_probes(experiment, arm, epoch):
+                if frame.config_sig is None:
+                    return 0
+                return self.journal.outstanding_probes(db, experiment, arm, epoch,
+                                                        frame.config_sig, demand.at, revision)
+
+            frame.internal['outstanding_probes'] = outstanding_probes
             for module in ORDER:
                 profile, digest, rows = source.get(module.STAGE, (0, '', []))
                 frame.campaign_profiles[module.STAGE] = {'version': profile, 'digest': digest[:16]}
@@ -127,7 +135,8 @@ class FareDesk:
                     frame.indexed = self.journal.find_refs(db, module.STAGE, profile, frame.ticket_terms)
                 module.evaluate(frame, rows)
             exposure = self.journal.record_lookup(db, demand, revision, frame.fare_trace.get('remember'),
-                                                  len(frame.assigned_routes), frame.fare_trace.pop('allocation', None))
+                                                  len(frame.assigned_routes), frame.fare_trace.pop('allocation', None),
+                                                  frame.config_sig)
         for private_field in ('remember',):
             frame.fare_trace.pop(private_field, None)
         return {'revision': revision, 'request': exposure, 'profiles': frame.campaign_profiles, 'result': frame.assigned_routes,

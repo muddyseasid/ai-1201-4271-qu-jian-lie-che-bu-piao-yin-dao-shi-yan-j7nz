@@ -25,11 +25,17 @@ def ready(values, **request):
     frame.eligible_entries['option'] = FareDestination('option','candidate','north',values)
     return frame
 
-def traffic(stats, epoch='reissue-v2'):
+def traffic(stats, epoch='reissue-v2', sig='cfg-restored'):
     frame = ready({})
     frame.fare_trace['experiment'] = {'name':'interval-fare','epoch':'reissue-v2',
                                    'variant':'pilot','control':'desk','arm':'pilot'}
-    frame.feedback[('interval-fare', 'pilot', epoch)] = stats
+    frame.config_sig = sig
+    frame.feedback[('interval-fare', 'pilot', epoch, sig)] = stats
+    return frame
+
+
+def with_probe_outstanding(frame):
+    frame.internal['outstanding_probes'] = lambda experiment, arm, epoch: 1
     return frame
 
 
@@ -71,3 +77,54 @@ class TestBusinessRules(TestCase):
         demand = traffic({'measured':1, 'faults':1, 'elapsed':5000})
         service.evaluate(demand, [dict(ROWS[0], minimum=2)])
         self.assertEqual(demand.fare_trace['experiment']['arm'], 'pilot')
+
+    def test_stale_config_failures_keep_crew_until_healthy_receipt(self):
+        # After rollback the failures stay attributed to the old configuration: self-service is
+        # held on the crew arm (recovery pending), but one canary probe is admitted.
+        demand = traffic({'measured':1, 'faults':0, 'elapsed':100})
+        demand.feedback.clear()
+        demand.feedback[('interval-fare', 'pilot', 'reissue-v2', 'cfg-bad')] = {
+            'measured': 4, 'faults': 4, 'elapsed': 3000}
+        service.evaluate(demand, ROWS)
+        experiment = demand.fare_trace['experiment']
+        self.assertEqual(experiment['arm'], 'pilot')
+        self.assertEqual(experiment['reason'], 'rail_entry_recovery_probe')
+        self.assertEqual(experiment['health'], 'recovery_probe')
+
+    def test_outstanding_probe_blocks_a_second_self_service_exposure(self):
+        demand = with_probe_outstanding(traffic({'measured':1, 'faults':0, 'elapsed':100}))
+        demand.feedback.clear()
+        demand.feedback[('interval-fare', 'pilot', 'reissue-v2', 'cfg-bad')] = {
+            'measured': 4, 'faults': 4, 'elapsed': 3000}
+        service.evaluate(demand, ROWS)
+        experiment = demand.fare_trace['experiment']
+        self.assertEqual(experiment['arm'], 'desk')
+        self.assertEqual(experiment['reason'], 'rail_entry_recovery_pending')
+        self.assertEqual(demand.fare_exclusions['rail_entry_recovery_pending'], 1)
+
+    def test_healthy_receipt_under_restored_config_resumes_self_service(self):
+        demand = traffic({'measured':2, 'faults':0, 'elapsed':400})
+        demand.feedback[('interval-fare', 'pilot', 'reissue-v2', 'cfg-bad')] = {
+            'measured': 4, 'faults': 4, 'elapsed': 3000}
+        service.evaluate(demand, ROWS)
+        experiment = demand.fare_trace['experiment']
+        self.assertEqual(experiment['arm'], 'pilot')
+        self.assertEqual(experiment['health'], 'recovered')
+        self.assertNotIn('rail_entry_circuit_open', demand.fare_exclusions)
+
+    def test_faulty_receipt_under_restored_config_keeps_crew(self):
+        demand = traffic({'measured':2, 'faults':1, 'elapsed':400})
+        demand.feedback[('interval-fare', 'pilot', 'reissue-v2', 'cfg-bad')] = {
+            'measured': 4, 'faults': 4, 'elapsed': 3000}
+        service.evaluate(demand, ROWS)
+        experiment = demand.fare_trace['experiment']
+        self.assertEqual(experiment['arm'], 'desk')
+        self.assertEqual(experiment['reason'], 'rail_entry_circuit_open')
+
+    def test_late_failure_from_superseded_config_does_not_taint_other_epoch(self):
+        demand = traffic({'measured':2, 'faults':0, 'elapsed':400})
+        demand.feedback[('interval-fare', 'pilot', 'superseded-epoch', 'cfg-bad')] = {
+            'measured': 4, 'faults': 4, 'elapsed': 3000}
+        service.evaluate(demand, ROWS)
+        self.assertEqual(demand.fare_trace['experiment']['arm'], 'pilot')
+        self.assertEqual(demand.fare_trace['experiment']['health'], 'normal')

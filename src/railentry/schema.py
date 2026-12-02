@@ -158,6 +158,7 @@ class TicketReview:
     withdrawn: set[str] = field(default_factory=set)
     fare_trace: dict = field(default_factory=dict)
     assigned_routes: list[dict] = field(default_factory=list)
+    config_sig: str | None = None
 
     def __post_init__(self):
         self.ticket_terms = self.ticket_terms or terms(self.demand.query)

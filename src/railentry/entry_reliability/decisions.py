@@ -6,18 +6,21 @@ def evaluate_health(frame, policies):
     experiment = frame.fare_trace.get('experiment')
     if not experiment:
         return
-    watched = (experiment['name'], experiment['variant'], experiment['epoch'])
-    window = frame.feedback.get(watched)
+    name = experiment['name']
+    variant = experiment['variant']
+    epoch = experiment['epoch']
+    config_sig = frame.config_sig
+    current = frame.feedback.get((name, variant, epoch, config_sig))
+    # Failures recorded under earlier configurations stay attributed to those configurations;
+    # after a rollback they mark the lane as tainted but never count against the restored one.
+    tainted = any(window['faults'] > 0 and sig != config_sig
+                  for (experiment_name, arm, window_epoch, sig), window in frame.feedback.items()
+                  if experiment_name == name and arm == variant and window_epoch == epoch)
     settings = applicable(frame, policies)
-    active = experiment['arm'] == experiment['variant']
-    if active and settings and window:
-        cap = settings[0].values
-        measured = window['measured']
-        if measured >= cap['minimum'] and degraded(window, cap):
-            experiment['arm'] = experiment['control']
-            experiment['reason'] = 'rail_entry_circuit_open'
-            frame.fare_exclusions['rail_entry_circuit_open'] += 1
-        experiment['observed'] = measured
+    cap = settings[0].values if settings else None
+    if experiment['arm'] == variant and cap:
+        decide_recovery(frame, experiment, current, tainted, cap)
+    experiment['observed'] = current['measured'] if current else None
     arm = experiment['arm']
     for ref, entry in list(frame.eligible_entries.items()):
         if entry.journey_facts.get('arm') != arm:
@@ -25,7 +28,37 @@ def evaluate_health(frame, policies):
         else:
             frame.eligible_entries[ref] = entry.vote('rail_status', 1., experiment_arm=arm)
     if frame.eligible_entries:
-        frame.fare_trace['allocation'] = (experiment['name'], arm, experiment['epoch'])
+        frame.fare_trace['allocation'] = (name, arm, epoch)
+
+
+def decide_recovery(frame, experiment, window, tainted, cap):
+    variant = experiment['variant']
+    if window is not None and window['measured'] >= cap['minimum'] and degraded(window, cap):
+        switch_to_crew(frame, experiment, 'rail_entry_circuit_open', 'circuit_open')
+        return
+    if not tainted:
+        experiment['health'] = 'normal'
+        return
+    if window is not None and not degraded(window, cap):
+        # A valid healthy receipt under the restored configuration reopens self-service.
+        experiment['health'] = 'recovered'
+        return
+    # The fault history belongs to a superseded configuration and the current one has not yet
+    # produced a healthy receipt. Keep human handling while admitting a single canary exposure.
+    counter = frame.internal.get('outstanding_probes')
+    awaiting = counter(experiment['name'], variant, experiment['epoch']) if callable(counter) else 0
+    if awaiting:
+        switch_to_crew(frame, experiment, 'rail_entry_recovery_pending', 'recovery_pending')
+        return
+    experiment['reason'] = 'rail_entry_recovery_probe'
+    experiment['health'] = 'recovery_probe'
+
+
+def switch_to_crew(frame, experiment, reason, health):
+    experiment['arm'] = experiment['control']
+    experiment['reason'] = reason
+    experiment['health'] = health
+    frame.fare_exclusions[reason] += 1
 
 
 def degraded(window, cap):

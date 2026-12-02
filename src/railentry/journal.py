@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS commands (command_id TEXT PRIMARY KEY, digest TEXT NO
 CREATE TABLE IF NOT EXISTS lookups (
     id INTEGER PRIMARY KEY, actor TEXT NOT NULL, revision INTEGER NOT NULL, thread TEXT,
     clue TEXT, scope TEXT NOT NULL, search_at INTEGER NOT NULL, count INTEGER NOT NULL,
-    experiment TEXT, arm TEXT, outcome_epoch TEXT);
+    experiment TEXT, arm TEXT, outcome_epoch TEXT, config_sig TEXT);
 CREATE INDEX IF NOT EXISTS conversation_latest ON lookups(actor, thread, id DESC);
 CREATE TABLE IF NOT EXISTS feedback (
     exposure INTEGER NOT NULL REFERENCES lookups(id), event TEXT NOT NULL,
@@ -47,6 +47,9 @@ class ExposureLedger:
         with closing(self.connect()) as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript(DDL)
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(lookups)')}
+            if 'config_sig' not in columns:
+                db.execute('ALTER TABLE lookups ADD COLUMN config_sig TEXT')
 
     def connect(self):
         db = sqlite3.connect(self.filename, timeout=6, isolation_level=None)
@@ -144,21 +147,43 @@ class ExposureLedger:
         return dict(row) if row else {}
 
     @staticmethod
-    def measured(db, at):
-        measurements = db.execute('''SELECT l.experiment,l.arm,l.outcome_epoch,count(*) AS measured,
-                 sum(1-f.success) AS faults, sum(f.elapsed) AS elapsed FROM feedback f
-                 JOIN lookups l ON l.id=f.exposure WHERE f.recorded<=? AND f.recorded>?-86400
-                 GROUP BY l.experiment,l.arm,l.outcome_epoch''', (at, at))
-        return {(r['experiment'], r['arm'], r['outcome_epoch']): dict(r) for r in measurements}
+    def release_signature(db, release):
+        try:
+            manifest = db.execute('SELECT encoded FROM release_manifest WHERE revision=?',
+                                  (release,)).fetchone()[0]
+        except TypeError:
+            return None
+        return checksum(json.loads(manifest))
 
     @staticmethod
-    def record_lookup(db, demand, revision, clue, results, allocation):
+    def measured(db, at):
+        measurements = db.execute('''SELECT l.experiment,l.arm,l.outcome_epoch,l.config_sig,count(*) AS measured,
+                 sum(1-f.success) AS faults, sum(f.elapsed) AS elapsed FROM feedback f
+                 JOIN lookups l ON l.id=f.exposure WHERE f.recorded<=? AND f.recorded>?-86400
+                 GROUP BY l.experiment,l.arm,l.outcome_epoch,l.config_sig''', (at, at))
+        return {(r['experiment'], r['arm'], r['outcome_epoch'], r['config_sig']): dict(r) for r in measurements}
+
+    @staticmethod
+    def record_lookup(db, demand, revision, clue, results, allocation, config_sig=None):
         experiment, arm, epoch = allocation or (None, None, None)
         cursor = db.execute('''INSERT INTO lookups(actor, revision, thread, clue, scope, search_at, count,
-                                                   experiment, arm, outcome_epoch) VALUES (?,?,?,?,?,?,?,?,?,?)''',
+                                                   experiment, arm, outcome_epoch, config_sig)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
                             (demand.actor, revision, demand.thread, clue if demand.thread else None, demand.scope,
-                             demand.at, results, experiment, arm, epoch))
+                             demand.at, results, experiment, arm, epoch, config_sig))
         return cursor.lastrowid
+
+    @staticmethod
+    def outstanding_probes(db, experiment, arm, epoch, config_sig, at, since_revision):
+        # Canary exposures already routed to the self-service arm under this configuration, still
+        # awaiting an outcome. Lookups from an earlier healthy deployment of an identical
+        # configuration are not probes, so only releases at or after the current head are counted.
+        row = db.execute('''SELECT count(*) FROM lookups l
+                            WHERE l.experiment=? AND l.arm=? AND l.outcome_epoch=? AND l.config_sig=?
+                              AND l.revision>=? AND l.search_at>? -86400
+                              AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.exposure=l.id)''',
+                         (experiment, arm, epoch, config_sig, since_revision, at)).fetchone()
+        return row[0]
 
     @staticmethod
     def record_feedback(db, exposure, actor, event, ok, duration, recorded):
@@ -169,10 +194,14 @@ class ExposureLedger:
             raise ContractError('feedback_window', 'observations must arrive within the exposure day')
         existing = db.execute('SELECT event, success, elapsed, recorded FROM feedback WHERE exposure=?',
                               (exposure,)).fetchone()
-        value = (event, ok, duration, recorded)
         if existing:
-            if tuple(existing) != value:
+            if tuple(existing[column] for column in ('event', 'success', 'elapsed')) != (event, ok, duration):
                 raise ContractError('feedback_conflict', 'an exposure already has an outcome')
+            if existing['recorded'] != recorded:
+                # A retried receipt that only moves the reporting time is re-stamped without
+                # inserting another row, so the exposure is never counted twice.
+                db.execute('UPDATE feedback SET recorded=? WHERE exposure=?', (recorded, exposure))
+                return {'exposure': exposure, 'status': 'retimed'}
             return {'exposure': exposure, 'status': 'replayed'}
-        db.execute('INSERT INTO feedback VALUES (?,?,?,?,?)', (exposure, *value))
+        db.execute('INSERT INTO feedback VALUES (?,?,?,?,?)', (exposure, event, ok, duration, recorded))
         return {'exposure': exposure, 'status': 'recorded'}

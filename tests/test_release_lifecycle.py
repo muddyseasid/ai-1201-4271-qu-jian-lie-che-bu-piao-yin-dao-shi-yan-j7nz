@@ -120,3 +120,69 @@ class TestReleaseLifecycle(TestCase):
         with self.assertRaises(ContractError) as denied:
             self.engine.feedback(observation | {'actor':'wrong-operator'})
         self.assertEqual(denied.exception.code, 'unknown_exposure')
+
+    def _broken_release_then_rollback(self):
+        self.engine.publish(self.sample['seed'])
+        self.engine.lookup(self.sample['demand'])
+        self.engine.publish(self.sample['change'])
+        broken = self.engine.lookup(self.sample['degraded'])
+        self.assertEqual(broken['context']['experiment']['arm'], 'pilot')
+        failure = self.sample['feedback'] | {'exposure': broken['request']}
+        self.assertEqual(self.engine.feedback(failure)['status'], 'recorded')
+        self.engine.publish(self.sample['restore'])
+        return broken, failure
+
+    def test_rollback_recovers_self_service_only_after_healthy_receipt(self):
+        broken, failure = self._broken_release_then_rollback()
+
+        # The stale failure belongs to the superseded configuration: the first recheck stays on
+        # the crew arm (recovery pending) while a single canary probe is admitted.
+        canary = self.engine.lookup(self.sample['recheck'])
+        probe = canary['context']['experiment']
+        self.assertEqual(probe['arm'], 'pilot')
+        self.assertEqual(probe['health'], 'recovery_probe')
+
+        # While the probe is unanswered, later queries keep routing to the crew arm.
+        waiting = self.engine.lookup(self.sample['recheck'] | {'at': self.sample['recheck']['at'] + 1})
+        self.assertEqual(waiting['context']['experiment']['arm'], 'desk')
+        self.assertEqual(waiting['context']['experiment']['reason'], 'rail_entry_recovery_pending')
+
+        # A late retimed retry of the old failure still counts against the old configuration only.
+        self.assertEqual(self.engine.feedback(failure | {'at': self.sample['recheck']['at'] + 2})['status'],
+                         'retimed')
+
+        # A healthy receipt under the restored configuration reopens normal self-service routing.
+        healthy = {'actor': 'operator', 'event': 'canary-healthy', 'success': True,
+                   'elapsed_ms': 300, 'at': self.sample['recheck']['at'] + 3}
+        self.assertEqual(self.engine.feedback(healthy | {'exposure': canary['request']})['status'], 'recorded')
+        recovered = self.engine.lookup(self.sample['recheck'] | {'at': self.sample['recheck']['at'] + 4})
+        self.assertEqual(recovered['context']['experiment']['arm'], 'pilot')
+        self.assertEqual(recovered['context']['experiment']['health'], 'recovered')
+
+    def test_fault_that_survives_rollback_keeps_routing_to_crew(self):
+        _broken, failure = self._broken_release_then_rollback()
+        canary = self.engine.lookup(self.sample['recheck'])
+        bad_probe = {'actor': 'operator', 'event': 'canary-failed', 'success': False,
+                     'elapsed_ms': 1500, 'at': self.sample['recheck']['at'] + 1}
+        self.assertEqual(self.engine.feedback(bad_probe | {'exposure': canary['request']})['status'], 'recorded')
+        still_manual = self.engine.lookup(self.sample['recheck'] | {'at': self.sample['recheck']['at'] + 2})
+        self.assertEqual(still_manual['context']['experiment']['arm'], 'desk')
+        self.assertEqual(still_manual['context']['experiment']['reason'], 'rail_entry_circuit_open')
+
+    def test_retimed_receipt_is_not_double_counted_but_changed_outcome_conflicts(self):
+        self.engine.publish(self.sample['seed'])
+        exposure = self.engine.lookup(self.sample['demand'])['request']
+        receipt = self.sample['feedback'] | {'exposure': exposure}
+        self.assertEqual(self.engine.feedback(receipt)['status'], 'recorded')
+        moved = dict(receipt, at=receipt['at'] + 10)
+        self.assertEqual(self.engine.feedback(moved)['status'], 'retimed')
+        self.assertEqual(self.engine.feedback(moved)['status'], 'replayed')
+        with self.engine.journal.transaction() as db:
+            rows = db.execute('SELECT count(*) FROM feedback WHERE exposure=?', (exposure,)).fetchone()[0]
+            self.assertEqual(rows, 1)
+        with self.assertRaises(ContractError) as denied:
+            self.engine.feedback(dict(moved, success=True))
+        self.assertEqual(denied.exception.code, 'feedback_conflict')
+        with self.assertRaises(ContractError) as denied:
+            self.engine.feedback(dict(moved, elapsed_ms=10))
+        self.assertEqual(denied.exception.code, 'feedback_conflict')
